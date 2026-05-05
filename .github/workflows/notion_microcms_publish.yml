@@ -1,0 +1,265 @@
+name: Notion approved microCMS draft publisher
+
+on:
+  schedule:
+    - cron: "0 0 * * *" # 09:00 JST
+  workflow_dispatch:
+
+jobs:
+  publish-approved-articles:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+      NOTION_DATABASE_ID: ${{ vars.NOTION_DATABASE_ID }}
+      MICROCMS_SERVICE_DOMAIN: ${{ secrets.MICROCMS_SERVICE_DOMAIN }}
+      MICROCMS_ENDPOINT: ${{ secrets.MICROCMS_ENDPOINT }}
+      MICROCMS_API_KEY: ${{ secrets.MICROCMS_API_KEY }}
+      SITE_BASE_URL: ${{ vars.SITE_BASE_URL || 'https://yamada-buhin.netlify.app' }}
+      AUTO_PUBLISH_ENABLED: ${{ vars.AUTO_PUBLISH_ENABLED || 'false' }}
+      MICROCMS_CONTENT_STATUS: ${{ vars.MICROCMS_CONTENT_STATUS || 'draft' }}
+      MAX_PUBLISH_PER_RUN: ${{ vars.MAX_PUBLISH_PER_RUN || '1' }}
+      MIN_BODY_CHARS: ${{ vars.MIN_BODY_CHARS || '1800' }}
+    steps:
+      - name: Publish approved Notion articles as microCMS drafts
+        run: |
+          python - <<'PY'
+          import datetime as dt
+          import html
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          FORBIDDEN = [
+              'aramakijake','月間推定検索数','Google月間推定検索数','検索データから見た優先テーマ','検索ボリューム',
+              'Keyword Planner','Google広告','KW信頼度','代替データ信頼度','品質ゲート','SEO運用チーム','サブエージェント','Codex',
+              'このKWを採用','最終KW','SERP観察','競合ページ型','ラッコキーワード有料','有料プラン','月額','課金','クレジットカード',
+              'Ahrefs','SE Ranking','Semrush','Ubersuggest','https://example.com','example.com','localhost',
+              '即納できます','在庫があります','全車種に適合','最安値','価格保証','価格表はこちら','競合他社より優れる'
+          ]
+          FAQ_HEADING = re.compile(r'^## FAQ\s*$', re.M)
+          H2 = re.compile(r'^##\s+', re.M)
+          H3_Q = re.compile(r'^###\s+(.+?)\s*$', re.M)
+          REQUIRED_PHRASE = '価格、納期、在庫、適合は、純正品番・数量などを確認したうえで回答します'
+
+          def env(name, default=''):
+              return os.environ.get(name) or default
+
+          def api(method, url, headers, body=None):
+              data = None
+              if body is not None:
+                  data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+                  headers = {**headers, 'Content-Type': 'application/json'}
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as res:
+                  raw = res.read().decode('utf-8')
+                  return json.loads(raw) if raw else {}
+
+          def notion_headers():
+              return {
+                  'Authorization': f"Bearer {env('NOTION_TOKEN')}",
+                  'Notion-Version': '2022-06-28',
+                  'Content-Type': 'application/json',
+              }
+
+          def rich_text(text):
+              return {'rich_text': [{'text': {'content': text[:1900]}}]} if text else {'rich_text': []}
+
+          def select_value(name):
+              return {'select': {'name': name}}
+
+          def date_value(day):
+              return {'date': {'start': day}}
+
+          def prop_text(page, name):
+              p = page.get('properties', {}).get(name, {})
+              typ = p.get('type')
+              if typ == 'title':
+                  return ''.join(x.get('plain_text','') for x in p.get('title', []))
+              if typ == 'rich_text':
+                  return ''.join(x.get('plain_text','') for x in p.get('rich_text', []))
+              if typ == 'url':
+                  return p.get('url') or ''
+              return ''
+
+          def prop_date(page, name):
+              p = page.get('properties', {}).get(name, {})
+              d = p.get('date') or {}
+              return d.get('start') or ''
+
+          def plain_rich_text(block):
+              return ''.join(t.get('plain_text','') for t in block.get(block.get('type'), {}).get('rich_text', []))
+
+          def blocks_to_markdown(page_id):
+              out = []
+              cursor = None
+              while True:
+                  url = f"https://api.notion.com/v1/blocks/{page_id}/children?page_size=100"
+                  if cursor:
+                      url += '&start_cursor=' + urllib.parse.quote(cursor)
+                  data = api('GET', url, notion_headers())
+                  for b in data.get('results', []):
+                      typ = b.get('type')
+                      text = plain_rich_text(b).strip()
+                      if typ == 'heading_1' and text:
+                          out.append('# ' + text)
+                      elif typ == 'heading_2' and text:
+                          out.append('## ' + text)
+                      elif typ == 'heading_3' and text:
+                          out.append('### ' + text)
+                      elif typ == 'bulleted_list_item' and text:
+                          out.append('- ' + text)
+                      elif typ == 'numbered_list_item' and text:
+                          out.append('1. ' + text)
+                      elif typ == 'paragraph' and text:
+                          out.append(text)
+                      elif typ == 'quote' and text:
+                          out.append('> ' + text)
+                      elif typ == 'divider':
+                          out.append('---')
+                  if not data.get('has_more'):
+                      break
+                  cursor = data.get('next_cursor')
+              return '\n\n'.join(out).strip()
+
+          def extract_faq(md):
+              m = FAQ_HEADING.search(md)
+              if not m:
+                  return []
+              start = m.end()
+              next_h2 = H2.search(md, start)
+              section = md[start: next_h2.start() if next_h2 else len(md)]
+              matches = list(H3_Q.finditer(section))
+              faqs = []
+              for i, q in enumerate(matches):
+                  answer_start = q.end()
+                  answer_end = matches[i+1].start() if i + 1 < len(matches) else len(section)
+                  question = q.group(1).strip()
+                  answer = section[answer_start:answer_end].strip()
+                  if question:
+                      faqs.append({'question': question, 'answer': answer})
+              return faqs
+
+          def validate(md, slug):
+              errors = []
+              for term in FORBIDDEN:
+                  if term in md:
+                      errors.append(f'forbidden term: {term}')
+              if len(md) < int(env('MIN_BODY_CHARS','1800')):
+                  errors.append('body too short')
+              if REQUIRED_PHRASE not in md:
+                  errors.append('required risk phrase missing')
+              faqs = extract_faq(md)
+              if len(faqs) < 4:
+                  errors.append('FAQ count below 4')
+              faq_section = ''
+              m = FAQ_HEADING.search(md)
+              if m:
+                  n = H2.search(md, m.end())
+                  faq_section = md[m.end(): n.start() if n else len(md)]
+              for bad in ['著者プロフィール','著者・運営者情報','純正品番・数量で相談する','CTA']:
+                  if bad in faq_section:
+                      errors.append(f'FAQ section includes non-FAQ heading: {bad}')
+              return errors
+
+          def structured_data(title, slug, url, md):
+              base = env('SITE_BASE_URL','https://yamada-buhin.netlify.app').rstrip('/')
+              faqs = extract_faq(md)
+              return {
+                  '@context': 'https://schema.org',
+                  '@graph': [
+                      {'@type':'WebPage','name':title,'url':url,'mainEntityOfPage':url,'isPartOf':{'@id':base+'/#organization'}},
+                      {'@type':'BreadcrumbList','itemListElement':[
+                          {'@type':'ListItem','position':1,'name':'ホーム','item':base+'/'},
+                          {'@type':'ListItem','position':2,'name':'取扱商品','item':base+'/products/'},
+                          {'@type':'ListItem','position':3,'name':title,'item':url},
+                      ]},
+                      {'@type':'FAQPage','mainEntity':[
+                          {'@type':'Question','name':f['question'],'acceptedAnswer':{'@type':'Answer','text':f['answer']}} for f in faqs
+                      ]},
+                      {'@type':'Organization','@id':base+'/#organization','name':'山田部品','url':base+'/'},
+                  ]
+              }
+
+          def microcms_body(title, slug, url, md):
+              return {
+                  'title': title,
+                  'slug': slug,
+                  'canonicalUrl': url,
+                  'body': md,
+                  'structuredData': structured_data(title, slug, url, md),
+                  'publishBlocked': True,
+                  'publishBlockReason': 'human_review_required',
+              }
+
+          def update_page(page_id, properties):
+              api('PATCH', 'https://api.notion.com/v1/pages/' + page_id, notion_headers(), {'properties': properties})
+
+          def query_due(today):
+              body = {'filter': {'and': [
+                  {'property':'Status','select':{'equals':'OK'}},
+                  {'property':'Publish at','date':{'on_or_before':today}},
+              ]}, 'page_size': 20}
+              data = api('POST', f"https://api.notion.com/v1/databases/{env('NOTION_DATABASE_ID')}/query", notion_headers(), body)
+              return data.get('results', [])
+
+          def put_microcms(slug, body):
+              status = env('MICROCMS_CONTENT_STATUS','draft').lower()
+              query = '?status=draft' if status == 'draft' else ''
+              service = env('MICROCMS_SERVICE_DOMAIN')
+              endpoint = env('MICROCMS_ENDPOINT')
+              url = f"https://{service}.microcms.io/api/v1/{endpoint}/{urllib.parse.quote(slug)}{query}"
+              return api('PUT', url, {'X-MICROCMS-API-KEY': env('MICROCMS_API_KEY')}, body)
+
+          required = ['NOTION_TOKEN','NOTION_DATABASE_ID','MICROCMS_SERVICE_DOMAIN','MICROCMS_ENDPOINT','MICROCMS_API_KEY']
+          missing = [x for x in required if not env(x)]
+          if missing:
+              print('not configured; missing: ' + ', '.join(missing))
+              sys.exit(0)
+
+          today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date().isoformat()
+          rows = query_due(today)
+          print(f'due rows: {len(rows)}')
+          max_count = int(env('MAX_PUBLISH_PER_RUN','1'))
+          enabled = env('AUTO_PUBLISH_ENABLED','false').lower() == 'true'
+          done = 0
+          for row in rows:
+              if done >= max_count:
+                  break
+              page_id = row['id']
+              slug = prop_text(row, 'Slug').strip()
+              title = prop_text(row, 'Name').strip()
+              url = prop_text(row, 'Canonical URL').strip() or env('SITE_BASE_URL','https://yamada-buhin.netlify.app').rstrip('/') + '/products/' + slug + '/'
+              md = blocks_to_markdown(page_id)
+              if not md:
+                  msg = 'Notion page body is empty. Paste article body before setting Status=OK.'
+                  update_page(page_id, {'Status': select_value('停止'), 'Publish error': rich_text(msg)})
+                  print(slug + ': ' + msg)
+                  continue
+              errors = validate(md, slug)
+              if errors:
+                  msg = ' / '.join(errors)
+                  update_page(page_id, {'Status': select_value('停止'), 'Publish error': rich_text(msg)})
+                  print(slug + ': validation failed')
+                  continue
+              if not enabled:
+                  print(slug + ': dry-run only; AUTO_PUBLISH_ENABLED is not true')
+                  done += 1
+                  continue
+              res = put_microcms(slug, microcms_body(title, slug, url, md))
+              cid = str(res.get('id') or slug)
+              update_page(page_id, {
+                  'Status': select_value('公開済み'),
+                  'Published at': date_value(today),
+                  'microCMS Content ID': rich_text(cid),
+                  'Last publish log': rich_text('microCMS draft completed at ' + today),
+                  'Publish error': rich_text(''),
+              })
+              print(slug + ': microCMS draft write completed')
+              done += 1
+          print(f'processed rows: {done}')
+          PY
